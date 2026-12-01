@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from django.contrib.auth.models import User
 from .models import Medicine, UserMedicine, MedicineSchedule, DeviceToken, DoseLog
-
+from .models import Medicine, UserMedicine, MedicineSchedule, DeviceToken, DoseLog, UserChronicDisease, UserDrugAllergy
 
 # تسجيل مستخدم جديد
 class RegisterSerializer(serializers.ModelSerializer):
@@ -70,3 +70,17 @@ class DeviceTokenSerializer(serializers.ModelSerializer):
     class Meta:
         model = DeviceToken
         fields = '__all__'
+
+
+
+# الأمراض المزمنة للمستخدم
+class UserChronicDiseaseSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = UserChronicDisease
+        fields = ['disease_id', 'disease_name']
+
+# حساسية الأدوية للمستخدم
+class UserDrugAllergySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = UserDrugAllergy
+        fields = ['allergy_id', 'allergy_name']

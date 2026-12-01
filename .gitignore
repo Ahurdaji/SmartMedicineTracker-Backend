@@ -1,0 +1,8 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+*.bak
+firebase_credentials.json
+.idea/
+.DS_Store

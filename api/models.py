@@ -71,3 +71,45 @@ class DoseLog(models.Model):
 
     class Meta:
         db_table = 'Dose_Logs'
+
+
+# جدول User_Chronic_Diseases — الأمراض المزمنة لكل مستخدم
+class UserChronicDisease(models.Model):
+    disease_id = models.AutoField(primary_key=True)
+    user_id = models.IntegerField()
+    disease_name = models.CharField(max_length=100)
+
+    class Meta:
+        db_table = 'User_Chronic_Diseases'
+        managed = False
+
+
+class UserDrugAllergy(models.Model):
+    allergy_id = models.AutoField(primary_key=True)
+    user_id = models.IntegerField()
+    allergy_name = models.CharField(max_length=100)
+
+    class Meta:
+        db_table = 'User_Drug_Allergies'
+        managed = False
+
+
+class UserSafetyProfile(models.Model):
+    user_id = models.IntegerField(primary_key=True)
+    is_active = models.BooleanField(default=False)
+
+    class Meta:
+        db_table = 'User_Safety_Profile'
+        managed = False
+
+
+class DrugInteraction(models.Model):
+    """One pair of active ingredients from DDInter (names lowercase, drug_a < drug_b)."""
+    interaction_id = models.AutoField(primary_key=True)
+    drug_a = models.CharField(max_length=200)
+    drug_b = models.CharField(max_length=200)
+    severity = models.CharField(max_length=10)  # High / Medium / Low
+
+    class Meta:
+        db_table = 'Drug_Interactions'
+        managed = False

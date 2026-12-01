@@ -4,10 +4,11 @@ from rest_framework.response import Response
 from rest_framework import status
 from django.contrib.auth.models import User
 from django.contrib.auth.hashers import make_password, check_password
-from django.db import connection
+from django.db import connection, transaction
 from rest_framework_simplejwt.tokens import RefreshToken
-from .models import Medicine, UserMedicine, MedicineSchedule, DeviceToken, DoseLog
+from .models import Medicine, UserMedicine, MedicineSchedule, DeviceToken, DoseLog, UserChronicDisease, UserDrugAllergy, UserSafetyProfile
 from .serializers import *
+from .interactions import ingredient_names, find_interaction, RANK as SEVERITY_RANK
 
 
 # ─── 1. تسجيل مستخدم جديد ───────────────────────────
@@ -196,15 +197,44 @@ def add_medicine(request):
                 highest_severity = 'Low'
                 conflict_description = conflict.interaction_description
 
+    # فحص التداخل حسب المواد الفعالة (بيانات DDInter)
+    new_ingredients = ingredient_names(new_medicine.active_ingredient)
+    for um in user_medicines:
+        found = find_interaction(new_ingredients, ingredient_names(um.catalog.active_ingredient))
+        if found and SEVERITY_RANK[found[0]] > SEVERITY_RANK.get(highest_severity, 0):
+            highest_severity = found[0]
+            conflict_description = f'Interaction between {found[1]} (DDInter data)'
+            print(f"  [DDInter] {found[1]} -> {found[0]}")
+
     print(f"=== RESULT: highest_severity={highest_severity!r} ===\n")
     # إذا التضارب عالي — ارفض الإضافة
-    if highest_severity == 'High':
+    confirmed = str(request.data.get('confirmed', '')).lower() in ('true', '1')
+
+    # فحص الحساسية (فقط إذا بروفايل الأمان مفعّل)
+    allergy_match = None
+    profile = UserSafetyProfile.objects.filter(user_id=custom_user_id).first()
+    if profile and profile.is_active:
+        haystack = f"{new_medicine.name} {new_medicine.active_ingredient}".lower()
+        for al in UserDrugAllergy.objects.filter(user_id=custom_user_id):
+            if al.allergy_name.lower() in haystack:
+                allergy_match = al.allergy_name
+                break
+    if allergy_match and not confirmed:
         return Response({
             'allowed': False,
+            'requires_confirmation': True,
+            'reason': 'allergy',
+            'allergy': allergy_match,
+            'message': f'You are allergic to {allergy_match}. Send confirmed=true to add this medicine anyway.'
+        }, status=status.HTTP_409_CONFLICT)
+    if highest_severity == 'High' and not confirmed:
+        return Response({
+            'allowed': False,
+            'requires_confirmation': True,
             'severity': 'High',
-            'message': 'Cannot add this medicine due to high-risk interaction!',
+            'message': 'High-risk interaction! Send confirmed=true to add this medicine anyway.',
             'description': conflict_description
-        }, status=status.HTTP_400_BAD_REQUEST)
+        }, status=status.HTTP_409_CONFLICT)
 
     # أضف الدواء
     data = request.data.copy()
@@ -221,6 +251,9 @@ def add_medicine(request):
             response_data['warning'] = True
             response_data['severity'] = highest_severity
             response_data['description'] = conflict_description
+        if allergy_match:
+            response_data['warning'] = True
+            response_data['allergy'] = allergy_match
         return Response(response_data, status=status.HTTP_201_CREATED)
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
@@ -379,20 +412,27 @@ def mark_dose(request):
         return Response({'error': 'medicine_id and scheduled_time are required'},
                         status=status.HTTP_400_BAD_REQUEST)
 
-    log = DoseLog.objects.create(
+    # الدواء لازم يكون للمستخدم نفسه
+    if not UserMedicine.objects.filter(medicine_id=medicine_id, user_id=custom_user_id).exists():
+        return Response({'error': 'Medicine not found'},
+                        status=status.HTTP_404_NOT_FOUND)
+
+    # لو الجرعة مسجلة من قبل → حدّثها، وإلا أنشئ جديدة
+    log, created = DoseLog.objects.update_or_create(
         user_id=custom_user_id,
         medicine_id=medicine_id,
         scheduled_time=scheduled_time,
-        taken=taken,
-        taken_at=timezone.now() if taken else None
+        defaults={
+            'taken': taken,
+            'taken_at': timezone.now() if taken else None
+        }
     )
 
     return Response({
         'message': 'Dose logged successfully',
         'log_id': log.log_id,
         'taken': taken
-    }, status=status.HTTP_201_CREATED)
-
+    }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
 # ─── 13. تاريخ الجرعات ──────────────────────────────
 @api_view(['GET'])
@@ -465,3 +505,199 @@ def send_reminder(request):
     else:
         return Response({'error': 'Failed to send notification'},
                         status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+# ─── 16. الأمراض المزمنة (جلب + حفظ) ────────────────
+@api_view(['GET', 'POST'])
+@permission_classes([IsAuthenticated])
+def chronic_diseases(request):
+    custom_user_id = int(request.user.username.split('_')[1])
+
+    # GET → رجّع أمراض المستخدم
+    if request.method == 'GET':
+        diseases = UserChronicDisease.objects.filter(user_id=custom_user_id)
+        serializer = UserChronicDiseaseSerializer(diseases, many=True)
+        return Response(serializer.data)
+
+    # POST → احفظ القائمة الجديدة (تستبدل القديمة)
+    diseases = request.data.get('diseases')
+    if not isinstance(diseases, list):
+        return Response({'error': 'diseases must be a list, e.g. ["diabetes", "asthma"]'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    clean_names = []
+    for name in diseases:
+        name = str(name).strip().lower()
+        if name and name not in clean_names:
+            clean_names.append(name)
+
+    with transaction.atomic():
+        UserChronicDisease.objects.filter(user_id=custom_user_id).delete()
+        for name in clean_names:
+            UserChronicDisease.objects.create(user_id=custom_user_id, disease_name=name)
+
+    saved = UserChronicDisease.objects.filter(user_id=custom_user_id)
+    return Response({
+        'message': 'Chronic diseases saved successfully',
+        'diseases': UserChronicDiseaseSerializer(saved, many=True).data
+    }, status=status.HTTP_201_CREATED)
+
+
+
+# ─── 17. ملخص الجرعات لكل يوم (للتقويم) ─────────────
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def dose_summary(request):
+    from django.utils import timezone
+    custom_user_id = int(request.user.username.split('_')[1])
+
+    month = request.GET.get('month')
+    try:
+        year, mon = [int(x) for x in month.split('-')]
+        base = timezone.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        start = base.replace(year=year, month=mon)
+        if mon == 12:
+            end = base.replace(year=year + 1, month=1)
+        else:
+            end = base.replace(year=year, month=mon + 1)
+    except (AttributeError, ValueError):
+        return Response({'error': 'month is required, e.g. ?month=2026-11'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    logs = DoseLog.objects.filter(
+        user_id=custom_user_id,
+        scheduled_time__gte=start,
+        scheduled_time__lt=end
+    )
+
+    days = {}
+    for log in logs:
+        day = log.scheduled_time.strftime('%Y-%m-%d')
+        if day not in days:
+            days[day] = {'date': day, 'taken': 0, 'not_taken': 0}
+        if log.taken:
+            days[day]['taken'] += 1
+        else:
+            days[day]['not_taken'] += 1
+
+    result = []
+    for day in sorted(days):
+        item = days[day]
+        item['status'] = 'green' if item['not_taken'] == 0 else 'red'
+        result.append(item)
+
+    return Response(result)
+
+
+# ─── 19. حفظ نتيجة الـ AI (Gemini) في كتالوج الأدوية ─────────────
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def ai_save(request):
+    name = (request.data.get('name') or '').strip()
+    if not name:
+        return Response({'error': 'name is required'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # المواد الفعالة: قائمة (active_ingredients) أو نص واحد (active_ingredient)
+    ingredients = request.data.get('active_ingredients')
+    if isinstance(ingredients, list):
+        active = ', '.join(str(i).strip() for i in ingredients if str(i).strip())
+    else:
+        active = (request.data.get('active_ingredient') or '').strip()
+    if not active:
+        return Response({'error': 'active_ingredient is required'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    # إذا الدواء موجود بالكتالوج بنفس الاسم، نرجّع الموجود ولا نكرره
+    existing = Medicine.objects.filter(name__iexact=name).first()
+    if existing:
+        return Response({'catalog_id': existing.catalog_id,
+                         'name': existing.name,
+                         'created': False}, status=status.HTTP_200_OK)
+
+    med = Medicine.objects.create(
+        name=name[:150],
+        active_ingredient=active[:200],
+        strength=(request.data.get('strength') or None),
+        form=(request.data.get('form') or None),
+        description=(request.data.get('description') or None),
+    )
+    return Response({'catalog_id': med.catalog_id,
+                     'name': med.name,
+                     'created': True}, status=status.HTTP_201_CREATED)
+
+
+
+# ─── 20. حساسية الأدوية (جلب + حفظ) ─────────────────
+@api_view(['GET', 'POST'])
+@permission_classes([IsAuthenticated])
+def allergies(request):
+    custom_user_id = int(request.user.username.split('_')[1])
+
+    if request.method == 'GET':
+        items = UserDrugAllergy.objects.filter(user_id=custom_user_id)
+        return Response(UserDrugAllergySerializer(items, many=True).data)
+
+    names = request.data.get('allergies')
+    if not isinstance(names, list):
+        return Response({'error': 'allergies must be a list, e.g. ["penicillin"]'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    clean_names = []
+    for name in names:
+        name = str(name).strip().lower()
+        if name and name not in clean_names:
+            clean_names.append(name)
+
+    with transaction.atomic():
+        UserDrugAllergy.objects.filter(user_id=custom_user_id).delete()
+        for name in clean_names:
+            UserDrugAllergy.objects.create(user_id=custom_user_id, allergy_name=name)
+
+    saved = UserDrugAllergy.objects.filter(user_id=custom_user_id)
+    return Response({
+        'message': 'Allergies saved successfully',
+        'allergies': UserDrugAllergySerializer(saved, many=True).data
+    }, status=status.HTTP_201_CREATED)
+
+
+# ─── 21. تفعيل بروفايل الأمان (جلب + حفظ) ───────────
+@api_view(['GET', 'POST'])
+@permission_classes([IsAuthenticated])
+def safety_profile(request):
+    custom_user_id = int(request.user.username.split('_')[1])
+
+    if request.method == 'GET':
+        row = UserSafetyProfile.objects.filter(user_id=custom_user_id).first()
+        return Response({'active': bool(row.is_active) if row else False})
+
+    active = request.data.get('active')
+    if not isinstance(active, bool):
+        return Response({'error': 'active must be true or false'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    row = UserSafetyProfile.objects.filter(user_id=custom_user_id).first()
+    if row:
+        row.is_active = active
+        row.save()
+    else:
+        UserSafetyProfile.objects.create(user_id=custom_user_id, is_active=active)
+    return Response({'active': active}, status=status.HTTP_200_OK)
+
+
+# ─── Identify Medicine (Gemini AI) ───────────────────────────
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def identify_medicine(request):
+    scanned_text = request.data.get('scanned_text', '').strip()
+    if not scanned_text:
+        return Response({'error': 'scanned_text is required'},
+                        status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        from .gemini_service import identify_medicine as gemini_identify
+        result = gemini_identify(scanned_text)
+        return Response(result, status=status.HTTP_200_OK)
+    except Exception as e:
+        return Response({'error': 'AI service failed', 'detail': str(e)},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE)

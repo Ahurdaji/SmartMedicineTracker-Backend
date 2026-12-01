@@ -28,6 +28,15 @@ urlpatterns = [
     path('medicines/<int:medicine_id>/update/', views.update_medicine),
     path('doses/mark/', views.mark_dose),
     path('doses/history/', views.dose_history),
+    path('doses/summary/', views.dose_summary),
     path('profile/update/', views.update_profile),
     path('send-reminder/', views.send_reminder),
+    path('chronic-diseases/', views.chronic_diseases, name='chronic_diseases'),
+    path('medicines/ai-save/', views.ai_save, name='ai_save'),
+    path('allergies/', views.allergies, name='allergies'),
+    path('safety-profile/', views.safety_profile, name='safety_profile'),
+
+    # ── AI ────────────────────────────────
+    path('identify-medicine/', views.identify_medicine, name='identify_medicine'),
+
 ]

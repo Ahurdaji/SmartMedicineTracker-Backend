@@ -10,22 +10,24 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 
+import os
 from pathlib import Path
+from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# Load secrets from the .env file (this file is not uploaded to GitHub)
+load_dotenv(BASE_DIR / '.env')
 
-# Quick-start development settings - unsuitable for production
-# See https://docs.djangoproject.com/en/6.0/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-^ayo4v6-$_nvn(a)yf#uvo_o&!o!ey^5n4bm*8u_e%n)k_p)&#'
+SECRET_KEY = os.environ['SECRET_KEY']
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.environ.get('DEBUG', 'True') == 'True'
 
-ALLOWED_HOSTS = ['*']
+ALLOWED_HOSTS = os.environ.get('ALLOWED_HOSTS', '*').split(',')
 
 
 # Application definition
@@ -77,11 +79,15 @@ WSGI_APPLICATION = 'medicine_tracker.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'mssql',
-        'NAME': 'medicine_app',
-        'HOST': 'localhost',
+        'NAME': os.environ.get('DB_NAME', 'medicine_app'),
+        'USER': os.environ['DB_USER'],
+        'PASSWORD': os.environ['DB_PASSWORD'],
+        'HOST': os.environ.get('DB_HOST', '127.0.0.1'),
+        'PORT': os.environ.get('DB_PORT', '1433'),
         'OPTIONS': {
-            'driver': 'ODBC Driver 17 for SQL Server',
-            'trusted_connection': 'yes',
+            'driver': os.environ.get('DB_DRIVER', '/opt/homebrew/lib/libtdsodbc.so'),
+            'host_is_server': True,
+            'extra_params': 'TDS_Version=7.4',
         },
     }
 }
@@ -137,3 +143,49 @@ SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(days=7),
     'REFRESH_TOKEN_LIFETIME': timedelta(days=30),
 }
+# FreeTDS can't bind timezone-aware datetimes, so send them as naive UTC.
+import datetime
+from mssql import base as _mssql_base
+
+_orig_format_params = _mssql_base.CursorWrapper.format_params
+
+
+def _format_params(self, params):
+    fixed = tuple(
+        p.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        if isinstance(p, datetime.datetime) and p.tzinfo else p
+        for p in (params or ())
+    )
+    return _orig_format_params(self, fixed)
+
+
+_mssql_base.CursorWrapper.format_params = _format_params
+# FreeTDS can't bind a None parameter to a datetimeoffset column,
+# so write NULL straight into INSERT/UPDATE statements instead.
+_orig_execute = _mssql_base.CursorWrapper.execute
+
+
+def _execute(self, sql, params=None):
+    if (
+        params
+        and None in params
+        and isinstance(sql, str)
+        and sql.lstrip().upper().startswith(("INSERT", "UPDATE", "SET NOCOUNT ON INSERT", "SET NOCOUNT ON UPDATE"))
+    ):
+        parts = sql.split('%s')
+        if len(parts) - 1 == len(params):
+            out = [parts[0]]
+            kept = []
+            for value, tail in zip(params, parts[1:]):
+                if value is None:
+                    out.append('NULL')
+                else:
+                    out.append('%s')
+                    kept.append(value)
+                out.append(tail)
+            sql = ''.join(out)
+            params = tuple(kept)
+    return _orig_execute(self, sql, params)
+
+
+_mssql_base.CursorWrapper.execute = _execute

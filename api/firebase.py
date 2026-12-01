@@ -10,13 +10,14 @@ if not firebase_admin._apps:
     )
     firebase_admin.initialize_app(cred)
 
-def send_notification(device_token, title, body):
+def send_notification(device_token, title, body, data=None):
     try:
         message = messaging.Message(
             notification=messaging.Notification(
                 title=title,
                 body=body,
             ),
+            data={k: str(v) for k, v in data.items()} if data else None,
             token=device_token,
         )
         response = messaging.send(message)

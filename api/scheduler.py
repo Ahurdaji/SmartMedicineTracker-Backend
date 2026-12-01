@@ -38,11 +38,22 @@ def send_medicine_reminders():
         # Get medicine name
         medicine_name = schedule.medicine.catalog.name
 
+        # بيانات مخفية داخل الإشعار (زر "أخذت" يحتاجها)
+        scheduled_time = now.strftime("%Y-%m-%dT%H:%M:00")
+        data = {
+            'type': 'dose_reminder',
+            'medicine_id': schedule.medicine.medicine_id,
+            'schedule_id': schedule.schedule_id,
+            'scheduled_time': scheduled_time,
+            'medicine_name': medicine_name,
+        }
+
         # Send notification
         send_notification(
             device_token=device.token,
             title="💊 Medicine Reminder",
-            body=f"Time to take {medicine_name}!"
+            body=f"Time to take {medicine_name}!",
+            data=data
         )
         print(f"[Scheduler] Sent reminder for {medicine_name} to user {user_id}")
 
