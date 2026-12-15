@@ -125,3 +125,18 @@ class IngredientMapping(models.Model):
     class Meta:
         db_table = 'Ingredient_Mapping'
         managed = False
+
+
+class PasswordResetCode(models.Model):
+    """One "forgot password" code. Only the hash of the code is stored."""
+    reset_id = models.AutoField(primary_key=True)
+    user_id = models.IntegerField()
+    code_hash = models.CharField(max_length=255)
+    created_at = models.DateTimeField()
+    expires_at = models.DateTimeField()
+    attempts = models.IntegerField(default=0)
+    used = models.BooleanField(default=False)
+
+    class Meta:
+        db_table = 'Password_Reset_Codes'
+        managed = False

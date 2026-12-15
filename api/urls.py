@@ -36,6 +36,18 @@ urlpatterns = [
     path('allergies/', views.allergies, name='allergies'),
     path('safety-profile/', views.safety_profile, name='safety_profile'),
 
+    # ── Phone country picker ──────────────
+    path('countries/', views.countries, name='countries'),
+
+    # ── Reminder times of one medicine ────
+    path('medicines/<int:medicine_id>/schedules/', views.medicine_schedules, name='medicine_schedules'),
+
+    # ── Forgot password ───────────────────
+    path('password/forgot/', views.forgot_password, name='forgot_password'),
+    path('forgot-password/', views.forgot_password),  # same thing, the address the app uses now
+    path('password/verify/', views.verify_reset_code, name='verify_reset_code'),
+    path('password/reset/', views.reset_password, name='reset_password'),
+
     # ── AI ────────────────────────────────
     path('identify-medicine/', views.identify_medicine, name='identify_medicine'),
 

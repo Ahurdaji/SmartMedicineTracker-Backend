@@ -8,38 +8,74 @@ Every problem is returned as {"code": ..., "message": ...}.
 import re
 
 # ── Phone numbers ─────────────────────────────────────────
-# Country code -> (country, allowed digit counts WITHOUT the country code
-# and WITHOUT the leading 0).
-# Example: Turkey +90 5313792686 -> 10 digits.
-PHONE_RULES = {
-    '+90':  ('Turkey', (10,)),
-    '+963': ('Syria', (9,)),
-    '+962': ('Jordan', (9,)),
-    '+961': ('Lebanon', (7, 8)),
-    '+970': ('Palestine', (9,)),
-    '+972': ('Palestine / Israel', (9,)),
-    '+964': ('Iraq', (10,)),
-    '+966': ('Saudi Arabia', (9,)),
-    '+971': ('United Arab Emirates', (9,)),
-    '+974': ('Qatar', (8,)),
-    '+965': ('Kuwait', (8,)),
-    '+973': ('Bahrain', (8,)),
-    '+968': ('Oman', (8,)),
-    '+967': ('Yemen', (9,)),
-    '+20':  ('Egypt', (10,)),
-    '+212': ('Morocco', (9,)),
-    '+213': ('Algeria', (9,)),
-    '+216': ('Tunisia', (8,)),
-    '+218': ('Libya', (9,)),
-    '+249': ('Sudan', (9,)),
-    '+98':  ('Iran', (10,)),
-    '+49':  ('Germany', (10, 11)),
-    '+44':  ('United Kingdom', (10,)),
-    '+33':  ('France', (9,)),
-    '+31':  ('Netherlands', (9,)),
-    '+46':  ('Sweden', (7, 8, 9)),
-    '+1':   ('USA / Canada', (10,)),
-}
+# One entry per country, used by the phone check below AND by GET /api/countries/
+# (the country picker in the app).
+#   iso      : 2-letter country code (the flag is made from it)
+#   dial     : the country calling code
+#   masks    : how to group the digits, one mask per allowed length.
+#              Each X is one digit. The number is WITHOUT the country code
+#              and WITHOUT the leading 0.  Turkey: 531 379 26 86 -> "XXX XXX XX XX"
+COUNTRIES = [
+    # iso, dial,  English,                Arabic,                 Turkish,                    masks
+    ('TR', '+90',  'Turkey',               'تركيا',                'Türkiye',                  ['XXX XXX XX XX']),
+    ('SY', '+963', 'Syria',                'سوريا',                'Suriye',                   ['XXX XXX XXX']),
+    ('JO', '+962', 'Jordan',               'الأردن',               'Ürdün',                    ['X XXXX XXXX']),
+    ('LB', '+961', 'Lebanon',              'لبنان',                'Lübnan',                   ['X XXX XXX', 'XX XXX XXX']),
+    ('PS', '+970', 'Palestine',            'فلسطين',               'Filistin',                 ['XXX XXX XXX']),
+    ('IQ', '+964', 'Iraq',                 'العراق',               'Irak',                     ['XXX XXX XXXX']),
+    ('SA', '+966', 'Saudi Arabia',         'السعودية',             'Suudi Arabistan',          ['XX XXX XXXX']),
+    ('AE', '+971', 'United Arab Emirates', 'الإمارات',             'Birleşik Arap Emirlikleri', ['XX XXX XXXX']),
+    ('QA', '+974', 'Qatar',                'قطر',                  'Katar',                    ['XXXX XXXX']),
+    ('KW', '+965', 'Kuwait',               'الكويت',               'Kuveyt',                   ['XXXX XXXX']),
+    ('BH', '+973', 'Bahrain',              'البحرين',              'Bahreyn',                  ['XXXX XXXX']),
+    ('OM', '+968', 'Oman',                 'عُمان',                'Umman',                    ['XXXX XXXX']),
+    ('YE', '+967', 'Yemen',                'اليمن',                'Yemen',                    ['XXX XXX XXX']),
+    ('EG', '+20',  'Egypt',                'مصر',                  'Mısır',                    ['XXX XXX XXXX']),
+    ('LY', '+218', 'Libya',                'ليبيا',                'Libya',                    ['XX XXX XXXX']),
+    ('TN', '+216', 'Tunisia',              'تونس',                 'Tunus',                    ['XX XXX XXX']),
+    ('DZ', '+213', 'Algeria',              'الجزائر',              'Cezayir',                  ['XXX XX XX XX']),
+    ('MA', '+212', 'Morocco',              'المغرب',               'Fas',                      ['XXX XXX XXX']),
+    ('SD', '+249', 'Sudan',                'السودان',              'Sudan',                    ['XX XXX XXXX']),
+    ('IR', '+98',  'Iran',                 'إيران',                'İran',                     ['XXX XXX XXXX']),
+    ('IL', '+972', 'Israel',               'إسرائيل',              'İsrail',                   ['XX XXX XXXX']),
+    ('DE', '+49',  'Germany',              'ألمانيا',              'Almanya',                  ['XXX XXXXXXX', 'XXX XXXXXXXX']),
+    ('GB', '+44',  'United Kingdom',       'المملكة المتحدة',      'Birleşik Krallık',         ['XXXX XXXXXX']),
+    ('FR', '+33',  'France',               'فرنسا',                'Fransa',                   ['X XX XX XX XX']),
+    ('NL', '+31',  'Netherlands',          'هولندا',               'Hollanda',                 ['X XXXX XXXX']),
+    ('SE', '+46',  'Sweden',               'السويد',               'İsveç',                    ['XX XXX XX', 'XX XXX XXX', 'XX XXX XX XX']),
+    ('US', '+1',   'United States',        'الولايات المتحدة',     'Amerika Birleşik Devletleri', ['XXX XXX XXXX']),
+    ('CA', '+1',   'Canada',               'كندا',                 'Kanada',                   ['XXX XXX XXXX']),
+]
+
+
+def _flag(iso):
+    """'TR' -> 🇹🇷"""
+    return ''.join(chr(0x1F1E6 + ord(ch) - ord('A')) for ch in iso.upper())
+
+
+def countries_list():
+    """The list GET /api/countries/ returns."""
+    return [{
+        'iso': iso,
+        'flag': _flag(iso),
+        'dial_code': dial,
+        'name_en': en,
+        'name_ar': ar,
+        'name_tr': tr,
+        'digits': [m.count('X') for m in masks],
+        'masks': masks,
+    } for iso, dial, en, ar, tr, masks in COUNTRIES]
+
+
+# Dial code -> (country name, allowed digit counts). Built from COUNTRIES,
+# so the check and the picker can never disagree. (+1 = USA and Canada.)
+PHONE_RULES = {}
+for _iso, _dial, _en, _ar, _tr, _masks in COUNTRIES:
+    _name, _lengths = PHONE_RULES.get(_dial, (None, ()))
+    PHONE_RULES[_dial] = (
+        _en if _name is None else f'{_name} / {_en}',
+        tuple(sorted(set(_lengths) | {m.count('X') for m in _masks})),
+    )
 
 NAME_MAX = 100
 EMAIL_MAX = 150

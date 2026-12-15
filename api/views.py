@@ -9,8 +9,9 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from .models import Medicine, UserMedicine, MedicineSchedule, DeviceToken, DoseLog, UserChronicDisease, UserDrugAllergy, UserSafetyProfile
 from .serializers import *
 from .interactions import ingredient_names, find_interaction, normalize_ingredients, medicine_ingredients, resolve_medicine, check_medicines
-from .validators import (clean_name, clean_email, clean_phone,
+from .validators import (clean_name, clean_email, clean_phone, countries_list,
                          check_password as validate_password_rules, error_response_body)
+from .models import PasswordResetCode
 import logging
 from django.core.cache import cache
 
@@ -442,6 +443,10 @@ def delete_medicine(request, medicine_id):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def add_schedule(request):
+    custom_user_id = int(request.user.username.split('_')[1])
+    medicine_id = request.data.get('medicine') or request.data.get('medicine_id')
+    if not UserMedicine.objects.filter(medicine_id=medicine_id, user_id=custom_user_id).exists():
+        return Response({'error': 'Medicine not found'}, status=status.HTTP_404_NOT_FOUND)
     serializer = MedicineScheduleSerializer(data=request.data)
     if serializer.is_valid():
         serializer.save()
@@ -490,18 +495,31 @@ def update_medicine(request, medicine_id):
         return Response({'error': 'Medicine not found'},
                         status=status.HTTP_404_NOT_FOUND)
 
+    # مواعيد التذكير (اختياري): إذا انبعتت "times" منفحصها قبل ما نغيّر أي شي
+    times = None
+    if 'times' in request.data:
+        times, errors = parse_times(request.data.get('times'))
+        if errors:
+            return Response(error_response_body({'times': errors}),
+                            status=status.HTTP_400_BAD_REQUEST)
+
     # Update allowed fields
     medicine.dosage = request.data.get('dosage', medicine.dosage)
     medicine.instructions = request.data.get('instructions', medicine.instructions)
     medicine.start_date = request.data.get('start_date', medicine.start_date)
     medicine.end_date = request.data.get('end_date', medicine.end_date)
     medicine.duration_type = request.data.get('duration_type', medicine.duration_type)
-    medicine.save()
+    with transaction.atomic():
+        medicine.save()
+        if times is not None:
+            replace_schedule_times(medicine, times)
 
     serializer = UserMedicineSerializer(medicine)
     return Response({
         'message': 'Medicine updated successfully',
-        'data': serializer.data
+        'data': serializer.data,
+        'schedules': MedicineScheduleSerializer(
+            medicine.medicineschedule_set.order_by('time_of_day'), many=True).data,
     })
 
 
@@ -853,3 +871,245 @@ def identify_medicine(request):
         'description': shown.get('description'),
         'confidence': result.get('confidence') or 'medium',
     }, status=status.HTTP_200_OK)
+
+
+# ─── 22. قائمة الدول لاختيار مفتاح الهاتف ───────────
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def countries(request):
+    # ?lang=ar / en / tr  -> "name" بلغة التطبيق (افتراضياً إنكليزي)
+    lang = (request.GET.get('lang') or 'en').lower()[:2]
+    if lang not in ('ar', 'en', 'tr'):
+        lang = 'en'
+    data = countries_list()
+    for c in data:
+        c['name'] = c[f'name_{lang}']
+    return Response(data)
+
+
+# ─── 23. تعديل مواعيد التذكير لدواء موجود ───────────
+MAX_TIMES_PER_DAY = 12
+
+
+def parse_times(value):
+    """["08:00", "20:30"] -> ([time(8,0), time(20,30)], errors)"""
+    import datetime
+    if not isinstance(value, list) or not value:
+        return None, [{'code': 'times_required',
+                       'message': 'Send "times" as a list with at least one time, like ["08:00", "20:00"].'}]
+    if len(value) > MAX_TIMES_PER_DAY:
+        return None, [{'code': 'too_many_times',
+                       'message': f'A medicine can have at most {MAX_TIMES_PER_DAY} reminder times.'}]
+    result = []
+    for item in value:
+        try:
+            parsed = datetime.datetime.strptime(str(item).strip()[:5], '%H:%M').time()
+        except ValueError:
+            return None, [{'code': 'time_invalid',
+                           'message': f'"{item}" is not a valid time. Use 24-hour HH:MM, like "08:00" or "20:30".'}]
+        if parsed in result:
+            return None, [{'code': 'time_duplicate',
+                           'message': f'The time {parsed.strftime("%H:%M")} is there twice.'}]
+        result.append(parsed)
+    return sorted(result), []
+
+
+def replace_schedule_times(medicine, times):
+    """Makes the medicine's reminders exactly `times`.
+    - a time that stays the same keeps its schedule (and its schedule_id)
+    - a removed time is deleted, a new time is added
+    The reminder scheduler reads this table every minute, so new times work
+    right away. Dose history (Dose_Logs) is linked to the medicine, not to
+    the schedule, so it is not touched."""
+    existing = list(MedicineSchedule.objects.filter(medicine=medicine))
+    template = existing[0] if existing else None
+    keep = set()
+    for sch in existing:
+        t = sch.time_of_day.replace(second=0, microsecond=0)
+        if t in times and t not in keep:
+            keep.add(t)
+        else:
+            sch.delete()
+    for t in times:
+        if t not in keep:
+            MedicineSchedule.objects.create(
+                medicine=medicine,
+                time_of_day=t,
+                repeat_type=template.repeat_type if template else 'daily',
+                days_of_week=template.days_of_week if template else None,
+                enabled=template.enabled if template else True,
+            )
+
+
+@api_view(['GET', 'PUT'])
+@permission_classes([IsAuthenticated])
+def medicine_schedules(request, medicine_id):
+    custom_user_id = int(request.user.username.split('_')[1])
+    medicine = UserMedicine.objects.filter(medicine_id=medicine_id, user_id=custom_user_id).first()
+    if not medicine:
+        return Response({'error': 'Medicine not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'PUT':
+        times, errors = parse_times(request.data.get('times'))
+        if errors:
+            return Response(error_response_body({'times': errors}),
+                            status=status.HTTP_400_BAD_REQUEST)
+        with transaction.atomic():
+            replace_schedule_times(medicine, times)
+
+    schedules = MedicineSchedule.objects.filter(medicine=medicine).order_by('time_of_day')
+    data = MedicineScheduleSerializer(schedules, many=True).data
+    if request.method == 'PUT':
+        return Response({'message': 'Reminder times updated successfully', 'schedules': data})
+    return Response(data)
+
+
+# ─── 24. نسيت كلمة السر (كود من 6 أرقام على الإيميل) ──
+RESET_MAX_ATTEMPTS = 5          # محاولات غلط قبل ما يبطل الكود
+RESET_MIN_SECONDS_BETWEEN = 60  # لازم يستنى دقيقة بين كل طلب كود
+RESET_MAX_PER_HOUR = 5          # أكتر شي 5 أكواد بالساعة لنفس الإيميل
+
+GENERIC_FORGOT_MESSAGE = ('If this email is registered, a 6-digit code has been sent to it. '
+                          'The code is valid for 15 minutes.')
+
+
+def _user_by_email(email):
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT user_id, name, email FROM Users WHERE email = %s", [email])
+        return cursor.fetchone()
+
+
+def _client_ip(request):
+    return (request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')[0].strip()
+            or request.META.get('REMOTE_ADDR', ''))
+
+
+def _send_reset_email(to_email, name, code):
+    from django.core.mail import send_mail
+    from django.conf import settings
+    minutes = settings.PASSWORD_RESET_CODE_MINUTES
+    body = (
+        f"Hello {name},\n\n"
+        f"Your password reset code is: {code}\n"
+        f"It is valid for {minutes} minutes. If you did not ask for this, ignore this email.\n\n"
+        f"مرحباً، رمز إعادة تعيين كلمة المرور هو: {code}\n"
+        f"صالح لمدة {minutes} دقيقة.\n\n"
+        f"Merhaba, şifre sıfırlama kodunuz: {code}\n"
+        f"Kod {minutes} dakika geçerlidir.\n"
+    )
+    send_mail('Password reset code / رمز إعادة تعيين كلمة المرور / Şifre sıfırlama kodu',
+              body, settings.DEFAULT_FROM_EMAIL, [to_email])
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def forgot_password(request):
+    import secrets, datetime
+    from django.conf import settings
+    from django.core.cache import cache
+    from django.utils import timezone
+
+    email, e = clean_email(request.data.get('email'))
+    if e:
+        return Response(error_response_body({'email': e}), status=status.HTTP_400_BAD_REQUEST)
+
+    # حماية من الإزعاج: نفس الإيميل أو نفس الجهاز ما بيقدر يطلب كتير.
+    # منعدّ الطلبات حتى لو الإيميل مو موجود، مشان الجواب ما يكشف شي.
+    now_ts = timezone.now().timestamp()
+    for key in (f'pwreset:email:{email}', f'pwreset:ip:{_client_ip(request)}'):
+        recent = [t for t in cache.get(key, []) if now_ts - t < 3600]
+        limit = RESET_MAX_PER_HOUR if key.startswith('pwreset:email') else RESET_MAX_PER_HOUR * 4
+        if len(recent) >= limit or (key.startswith('pwreset:email') and recent
+                                    and now_ts - recent[-1] < RESET_MIN_SECONDS_BETWEEN):
+            return Response(error_response_body({'email': [{
+                'code': 'too_many_requests',
+                'message': 'Too many code requests. Please wait a minute and try again.'}]}),
+                status=status.HTTP_429_TOO_MANY_REQUESTS)
+        cache.set(key, recent + [now_ts], 3600)
+
+    user = _user_by_email(email)
+    if user:
+        user_id, name, real_email = user
+        code = f'{secrets.randbelow(1_000_000):06d}'
+        now = timezone.now()
+        with transaction.atomic():
+            # أي كود قديم بيبطل
+            PasswordResetCode.objects.filter(user_id=user_id, used=False).update(used=True)
+            PasswordResetCode.objects.create(
+                user_id=user_id, code_hash=make_password(code), created_at=now,
+                expires_at=now + datetime.timedelta(minutes=settings.PASSWORD_RESET_CODE_MINUTES))
+        try:
+            _send_reset_email(real_email, name, code)
+        except Exception as exc:
+            # ما منقول للمستخدم إنو فشل، بس منطبع الخطأ للمطوّر
+            print(f'[forgot_password] could not send email to user {user_id}: {exc}')
+
+    return Response({'message': GENERIC_FORGOT_MESSAGE})
+
+
+def _check_reset_code(email, code):
+    """Returns (reset_row, user_row, errors). Counts wrong attempts."""
+    from django.utils import timezone
+    bad = [{'code': 'code_invalid', 'message': 'The code is wrong or has expired. Ask for a new code.'}]
+    code = str(code or '').strip()
+    if not (len(code) == 6 and code.isdigit()):
+        return None, None, bad
+    user = _user_by_email(email)
+    if not user:
+        return None, None, bad
+    reset = (PasswordResetCode.objects
+             .filter(user_id=user[0], used=False, expires_at__gt=timezone.now())
+             .order_by('-created_at').first())
+    if not reset or reset.attempts >= RESET_MAX_ATTEMPTS:
+        return None, None, bad
+    if not check_password(code, reset.code_hash):
+        reset.attempts += 1
+        if reset.attempts >= RESET_MAX_ATTEMPTS:
+            reset.used = True
+        reset.save(update_fields=['attempts', 'used'])
+        return None, None, bad
+    return reset, user, []
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def verify_reset_code(request):
+    email, e = clean_email(request.data.get('email'))
+    if e:
+        return Response(error_response_body({'email': e}), status=status.HTTP_400_BAD_REQUEST)
+    _, _, errors = _check_reset_code(email, request.data.get('code'))
+    if errors:
+        return Response(error_response_body({'code': errors}), status=status.HTTP_400_BAD_REQUEST)
+    return Response({'valid': True, 'message': 'The code is correct.'})
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def reset_password(request):
+    email, e = clean_email(request.data.get('email'))
+    if e:
+        return Response(error_response_body({'email': e}), status=status.HTTP_400_BAD_REQUEST)
+
+    new_password = request.data.get('new_password') or ''
+    confirm = request.data.get('password_confirm')
+    errors = {}
+    reset, user, code_errors = _check_reset_code(email, request.data.get('code'))
+    if code_errors:
+        errors['code'] = code_errors
+    else:
+        pw_errors = validate_password_rules(new_password, name=user[1], email=user[2])
+        if pw_errors:
+            errors['new_password'] = pw_errors
+        if confirm is not None and confirm != new_password:
+            errors['password_confirm'] = [{'code': 'password_mismatch',
+                                           'message': 'Passwords do not match.'}]
+    if errors:
+        return Response(error_response_body(errors), status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("UPDATE Users SET password_hash = %s WHERE user_id = %s",
+                           [make_password(new_password), user[0]])
+        PasswordResetCode.objects.filter(user_id=user[0], used=False).update(used=True)
+
+    return Response({'message': 'Password changed successfully. You can log in with the new password.'})

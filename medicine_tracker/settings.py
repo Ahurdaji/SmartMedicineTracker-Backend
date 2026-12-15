@@ -225,3 +225,19 @@ CACHES = {
         'LOCATION': BASE_DIR / 'gemini_cache',
     }
 }
+
+
+# ── Email (used by "forgot password") ─────────────────────
+# Put these in .env. For Gmail you need an "App password", not your normal password.
+EMAIL_HOST = os.environ.get('EMAIL_HOST', 'smtp.gmail.com')
+EMAIL_PORT = int(os.environ.get('EMAIL_PORT', '587'))
+EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', 'True') == 'True'
+EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
+DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', EMAIL_HOST_USER or 'no-reply@medicine-app.local')
+EMAIL_TIMEOUT = 15
+if not (EMAIL_HOST_USER and EMAIL_HOST_PASSWORD):
+    # No email account set yet: print emails in the server console instead of sending.
+    EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
+
+PASSWORD_RESET_CODE_MINUTES = 15
