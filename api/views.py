@@ -9,38 +9,66 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from .models import Medicine, UserMedicine, MedicineSchedule, DeviceToken, DoseLog, UserChronicDisease, UserDrugAllergy, UserSafetyProfile
 from .serializers import *
 from .interactions import ingredient_names, find_interaction, RANK as SEVERITY_RANK
+from .validators import (clean_name, clean_email, clean_phone,
+                         check_password as validate_password_rules, error_response_body)
+
+
+def get_user_profile(user_id):
+    """The user's info as the app sees it (no password)."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT user_id, name, email, phone_country_code, phone_number "
+            "FROM Users WHERE user_id = %s", [user_id])
+        row = cursor.fetchone()
+    if not row:
+        return None
+    return {'user_id': row[0], 'name': row[1], 'email': row[2],
+            'phone_country_code': row[3], 'phone_number': row[4]}
 
 
 # ─── 1. تسجيل مستخدم جديد ───────────────────────────
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def register(request):
-    name = request.data.get('name')
-    email = request.data.get('email')
-    password = request.data.get('password')
-
-    if not name or not email or not password:
-        return Response({'error': 'name, email, and password are required'},
-                        status=status.HTTP_400_BAD_REQUEST)
-
-    password_hash = make_password(password)
+    errors = {}
+    name, e = clean_name(request.data.get('name'))
+    if e: errors['name'] = e
+    email, e = clean_email(request.data.get('email'))
+    if e: errors['email'] = e
+    phone_code, phone_number, e = clean_phone(
+        request.data.get('phone_country_code'), request.data.get('phone_number'))
+    if e: errors['phone_number'] = e
+    password = request.data.get('password') or ''
+    e = validate_password_rules(password, name=name, email=email)
+    if e: errors['password'] = e
+    # تأكيد كلمة السر اختياري: إذا انبعت لازم يطابق
+    confirm = request.data.get('password_confirm')
+    if confirm is not None and confirm != password:
+        errors['password_confirm'] = [{'code': 'password_mismatch',
+                                       'message': 'Passwords do not match.'}]
 
     with connection.cursor() as cursor:
-        cursor.execute("SELECT user_id FROM Users WHERE email = %s", [email])
-        if cursor.fetchone():
-            return Response({'error': 'Email already registered'},
+        if 'email' not in errors:
+            cursor.execute("SELECT user_id FROM Users WHERE email = %s", [email])
+            if cursor.fetchone():
+                errors['email'] = [{'code': 'email_taken',
+                                    'message': 'This email is already registered.'}]
+        if errors:
+            return Response(error_response_body(errors),
                             status=status.HTTP_400_BAD_REQUEST)
 
         cursor.execute(
-            "INSERT INTO Users (name, email, password_hash) VALUES (%s, %s, %s)",
-            [name, email, password_hash]
+            "INSERT INTO Users (name, email, password_hash, phone_country_code, phone_number) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            [name, email, make_password(password), phone_code, phone_number]
         )
         cursor.execute("SELECT TOP 1 user_id FROM Users WHERE email = %s", [email])
         custom_user_id = cursor.fetchone()[0]
 
     return Response({
         'message': 'Account created successfully',
-        'user_id': custom_user_id
+        'user_id': custom_user_id,
+        'user': get_user_profile(custom_user_id),
     }, status=status.HTTP_201_CREATED)
 
 
@@ -48,7 +76,7 @@ def register(request):
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def login_user(request):
-    email = request.data.get('email')
+    email = (request.data.get('email') or '').strip()
     password = request.data.get('password')
 
     if not email or not password:
@@ -68,6 +96,7 @@ def login_user(request):
 
     custom_user_id, name = row[0], row[1]
     temp_username = f'user_{custom_user_id}'
+    profile = get_user_profile(custom_user_id)
 
     temp_user, _ = User.objects.get_or_create(username=temp_username)
 
@@ -76,7 +105,10 @@ def login_user(request):
         'token': str(refresh.access_token),
         'user_id': custom_user_id,
         'username': temp_username,
-        'name': name
+        'name': name,
+        'email': profile['email'],
+        'phone_country_code': profile['phone_country_code'],
+        'phone_number': profile['phone_number'],
     })
 
 
@@ -89,8 +121,24 @@ def search_medicine(request):
         return Response({'error': 'Please provide a search term'},
                         status=status.HTTP_400_BAD_REQUEST)
 
-    medicines = Medicine.objects.filter(name__icontains=query)
-    serializer = MedicineSerializer(medicines, many=True)
+    # الكتالوج فيه نفس الدواء بأكثر من صف (صف لكل دواء بيتعارض معه)،
+    # فمنرجّع كل دواء مرة وحدة بس (أول صف حسب catalog_id).
+    # فحص التعارض عند الإضافة بيدوّر بالاسم على كل الصفوف، فما بيتأثر.
+    medicines = Medicine.objects.filter(name__icontains=query).order_by('catalog_id')
+    unique_medicines = []
+    seen = set()
+    for med in medicines:
+        key = (
+            (med.name or '').strip().lower(),
+            (med.strength or '').strip().lower(),
+            (med.form or '').strip().lower(),
+            (med.active_ingredient or '').strip().lower(),
+        )
+        if key not in seen:
+            seen.add(key)
+            unique_medicines.append(med)
+
+    serializer = MedicineSerializer(unique_medicines, many=True)
     return Response(serializer.data)
 
 
@@ -448,32 +496,61 @@ def dose_history(request):
 @api_view(['PUT'])
 @permission_classes([IsAuthenticated])
 def update_profile(request):
+    """Send only the fields you want to change: name, email,
+    phone_country_code + phone_number. To remove the phone, send
+    phone_number as an empty string."""
     custom_user_id = int(request.user.username.split('_')[1])
-    name = request.data.get('name')
-    email = request.data.get('email')
+    data = request.data
+    errors = {}
+    updates = {}
 
-    if not name and not email:
-        return Response({'error': 'Provide name or email to update'},
-                        status=status.HTTP_400_BAD_REQUEST)
+    if 'name' in data:
+        name, e = clean_name(data.get('name'))
+        if e: errors['name'] = e
+        else: updates['name'] = name
 
+    if 'email' in data:
+        email, e = clean_email(data.get('email'))
+        if e:
+            errors['email'] = e
+        else:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT user_id FROM Users WHERE email = %s AND user_id <> %s",
+                               [email, custom_user_id])
+                if cursor.fetchone():
+                    errors['email'] = [{'code': 'email_taken',
+                                        'message': 'This email is already registered.'}]
+                else:
+                    updates['email'] = email
+
+    if 'phone_number' in data and not str(data.get('phone_number') or '').strip():
+        # رقم فاضي = احذف الرقم
+        updates['phone_country_code'] = None
+        updates['phone_number'] = None
+    elif 'phone_number' in data or 'phone_country_code' in data:
+        code, number, e = clean_phone(data.get('phone_country_code'), data.get('phone_number'))
+        if e:
+            errors['phone_number'] = e
+        else:
+            updates['phone_country_code'] = code
+            updates['phone_number'] = number
+
+    if errors:
+        return Response(error_response_body(errors), status=status.HTTP_400_BAD_REQUEST)
+    if not updates:
+        return Response(error_response_body({'non_field_errors': [{
+            'code': 'nothing_to_update',
+            'message': 'Send at least one of: name, email, phone_country_code + phone_number.'}]}),
+            status=status.HTTP_400_BAD_REQUEST)
+
+    columns = list(updates)  # أسماء الأعمدة من الكود، مو من المستخدم
+    set_sql = ', '.join(f'[{c}] = %s' for c in columns)
     with connection.cursor() as cursor:
-        if name and email:
-            cursor.execute(
-                "UPDATE Users SET name = %s, email = %s WHERE user_id = %s",
-                [name, email, custom_user_id]
-            )
-        elif name:
-            cursor.execute(
-                "UPDATE Users SET name = %s WHERE user_id = %s",
-                [name, custom_user_id]
-            )
-        elif email:
-            cursor.execute(
-                "UPDATE Users SET email = %s WHERE user_id = %s",
-                [email, custom_user_id]
-            )
+        cursor.execute(f"UPDATE Users SET {set_sql} WHERE user_id = %s",
+                       [updates[c] for c in columns] + [custom_user_id])
 
-    return Response({'message': 'Profile updated successfully'})
+    return Response({'message': 'Profile updated successfully',
+                     'user': get_user_profile(custom_user_id)})
 
 
 # ─── 15. إرسال إشعار تذكير ──────────────────────────
