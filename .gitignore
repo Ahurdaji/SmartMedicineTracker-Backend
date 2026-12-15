@@ -6,3 +6,8 @@ __pycache__/
 firebase_credentials.json
 .idea/
 .DS_Store
+# local files made while the server runs
+venv/
+server_debug.log
+server_console.log
+gemini_cache/

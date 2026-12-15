@@ -113,3 +113,15 @@ class DrugInteraction(models.Model):
     class Meta:
         db_table = 'Drug_Interactions'
         managed = False
+
+
+# Ingredient missing from DDInter -> closely related ingredient that is in DDInter (see interactions.py)
+class IngredientMapping(models.Model):
+    ingredient = models.CharField(max_length=200, primary_key=True)
+    related = models.CharField(max_length=200, null=True)
+    reason = models.CharField(max_length=400, null=True)
+    source = models.CharField(max_length=20, default='gemini')
+
+    class Meta:
+        db_table = 'Ingredient_Mapping'
+        managed = False

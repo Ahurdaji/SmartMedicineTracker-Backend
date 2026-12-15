@@ -8,9 +8,130 @@ from django.db import connection, transaction
 from rest_framework_simplejwt.tokens import RefreshToken
 from .models import Medicine, UserMedicine, MedicineSchedule, DeviceToken, DoseLog, UserChronicDisease, UserDrugAllergy, UserSafetyProfile
 from .serializers import *
-from .interactions import ingredient_names, find_interaction, RANK as SEVERITY_RANK
+from .interactions import ingredient_names, find_interaction, normalize_ingredients, medicine_ingredients, resolve_medicine, check_medicines
 from .validators import (clean_name, clean_email, clean_phone,
                          check_password as validate_password_rules, error_response_body)
+import logging
+from django.core.cache import cache
+
+log = logging.getLogger('api')
+GEMINI_CACHE_SECONDS = 60 * 60 * 24 * 30   # remember each Gemini answer for 30 days
+
+
+def _request_lang(request):
+    """App language from the Accept-Language header the app sends (en / tr / ar)."""
+    lang = (request.META.get('HTTP_ACCEPT_LANGUAGE') or 'en')[:2].lower()
+    return lang if lang in ('en', 'tr', 'ar') else 'en'
+
+
+def _display(med, item):
+    """Catalog row for ids + internal English ingredients; what the user SEES comes from Gemini in their language."""
+    data = MedicineSerializer(med).data
+    shown = item.get('active_ingredients_display') or item.get('active_ingredients') or []
+    if isinstance(shown, str):
+        shown = [shown]
+    data['name'] = (item.get('name') or med.name).strip()
+    data['active_ingredient'] = ', '.join(str(x).strip() for x in shown if str(x).strip()) or med.active_ingredient
+    for f in ('strength', 'form', 'description'):
+        if item.get(f):
+            data[f] = item[f]
+    return data
+
+
+# ─── Interaction texts in the app language ──────────────
+_TXT = {
+    'pair': {'en': 'Interaction between {a} and {b} (DDInter data).',
+             'ar': 'تضارب بين {a} و {b} (بيانات DDInter).',
+             'tr': '{a} ile {b} arasında etkileşim (DDInter verisi).'},
+    'via': {'en': ' Note: {orig} is not in DDInter, so this is based on the closely related ingredient {rel}.',
+            'ar': ' ملاحظة: مادة {orig} غير موجودة في DDInter، لذلك هذا التضارب مبني على مادة قريبة منها هي {rel}.',
+            'tr': ' Not: {orig} DDInter\'da yok; bu sonuç ona çok yakın olan {rel} maddesine dayanıyor.'},
+    'unverified': {'en': 'There is no verified interaction information for {items} in {name}. Please ask your pharmacist before taking it with your other medicines.',
+                   'ar': 'لا توجد معلومات تضارب موثّقة للمادة {items} في {name}. يرجى استشارة الصيدلي قبل تناوله مع أدويتك الأخرى.',
+                   'tr': '{name} içindeki {items} için doğrulanmış etkileşim bilgisi yok. Diğer ilaçlarınızla birlikte kullanmadan önce eczacınıza danışın.'},
+}
+
+
+def _txt(key, lang, **kw):
+    return _TXT[key].get(lang, _TXT[key]['en']).format(**kw)
+
+
+def _conflict_text(result, lang):
+    text = _txt('pair', lang, a=result['a'], b=result['b'])
+    for orig, rel in result['via']:
+        text += _txt('via', lang, orig=orig, rel=rel)
+    return text
+
+
+def _fallback_items(query, lang):
+    """Gemini could not answer: best answer we already have, so the patient still gets a result.
+    1) the same search saved in another app language, 2) medicines saved before whose name matches,
+    3) the text is an ingredient DDInter knows (e.g. "ibuprofen")."""
+    for other in ('en', 'tr', 'ar'):
+        if other != lang:
+            items = cache.get(_cache_key('search:' + other, query))
+            if items:
+                return items
+    q = ' '.join(query.split())
+    rows = list(Medicine.objects.filter(name__icontains=q).order_by('catalog_id')[:5])
+    if rows:
+        return [{'name': m.name, 'active_ingredients': m.active_ingredient.split(', '),
+                 'strength': m.strength, 'form': m.form, 'description': m.description} for m in rows]
+    from .interactions import known_names, normalize_ingredient
+    n = normalize_ingredient(q)
+    if n in known_names():
+        return [{'name': n.title(), 'active_ingredients': [n]}]
+    return []
+
+
+def _fallback_from_text(text):
+    """Photo scan fallback: words read on the box on the phone (ML Kit) -> a medicine we already know."""
+    text = (text or '').lower()
+    if not text.strip():
+        return None
+    for m in Medicine.objects.order_by('catalog_id'):
+        name = (m.name or '').lower()
+        if len(name) >= 4 and name in text:
+            return {'name': m.name, 'active_ingredients': m.active_ingredient.split(', '),
+                    'strength': m.strength, 'form': m.form, 'description': m.description, 'confidence': 'medium'}
+    from .interactions import ingredient_names
+    found = sorted(ingredient_names(text))
+    if found:
+        return {'name': ' + '.join(f.title() for f in found), 'active_ingredients': found, 'confidence': 'low'}
+    return None
+
+
+def _cache_key(kind, text):
+    import hashlib
+    norm = ' '.join((text or '').lower().split())
+    return f'gemini:{kind}:' + hashlib.sha1(norm.encode('utf-8')).hexdigest()
+
+
+def _save_gemini_medicine(item):
+    """Store one Gemini medicine so the user can add it (user medicines point to a catalog row).
+    One row per name; the active ingredients are kept in DDInter spelling."""
+    name = (item.get('name') or '').strip()[:150]
+    ingredients = normalize_ingredients(item.get('active_ingredients') or item.get('active_ingredient') or [])
+    active = ', '.join(ingredients)[:200] or name.lower()
+    med = Medicine.objects.filter(name__iexact=name).order_by('catalog_id').first()
+    if med is None:
+        med = Medicine.objects.create(
+            name=name, active_ingredient=active,
+            strength=(item.get('strength') or None), form=(item.get('form') or None),
+            description=(item.get('description') or None),
+        )
+    else:
+        changed = False
+        if ingredients and med.active_ingredient != active:
+            med.active_ingredient = active; changed = True
+        for f in ('strength', 'form', 'description'):
+            if not getattr(med, f) and item.get(f):
+                setattr(med, f, item.get(f)); changed = True
+        if changed:
+            med.save()
+    return med
+
+
 
 
 def get_user_profile(user_id):
@@ -112,61 +233,63 @@ def login_user(request):
     })
 
 
-# ─── 3. البحث عن دواء ───────────────────────────────
+# ─── 3. البحث عن دواء (Gemini بأي لغة) ───────────────
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def search_medicine(request):
-    query = request.GET.get('q', '')
+    query = request.GET.get('q', '').strip()
     if not query:
         return Response({'error': 'Please provide a search term'},
                         status=status.HTTP_400_BAD_REQUEST)
 
-    # الكتالوج فيه نفس الدواء بأكثر من صف (صف لكل دواء بيتعارض معه)،
-    # فمنرجّع كل دواء مرة وحدة بس (أول صف حسب catalog_id).
-    # فحص التعارض عند الإضافة بيدوّر بالاسم على كل الصفوف، فما بيتأثر.
-    medicines = Medicine.objects.filter(name__icontains=query).order_by('catalog_id')
-    unique_medicines = []
-    seen = set()
-    for med in medicines:
-        key = (
-            (med.name or '').strip().lower(),
-            (med.strength or '').strip().lower(),
-            (med.form or '').strip().lower(),
-            (med.active_ingredient or '').strip().lower(),
-        )
-        if key not in seen:
-            seen.add(key)
-            unique_medicines.append(med)
+    lang = _request_lang(request)
+    key = _cache_key('search:' + lang, query)
+    items = cache.get(key)
+    if items is None:
+        try:
+            from .gemini_service import search_medicines
+            items = search_medicines(query, lang)
+            if items:                      # never remember an empty answer
+                cache.set(key, items, GEMINI_CACHE_SECONDS)
+            log.info('search %r [%s] -> %s', query, lang, [(i.get('name'), i.get('active_ingredients')) for i in items])
+        except Exception as e:
+            log.warning('search %r: Gemini failed (%s), using saved results', query, str(e)[:120])
+            items = _fallback_items(query, lang)
+            if not items:
+                return Response({'error': 'AI service failed', 'detail': str(e)},
+                                status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-    serializer = MedicineSerializer(unique_medicines, many=True)
-    return Response(serializer.data)
+    results, seen = [], set()
+    for item in items:
+        med = _save_gemini_medicine(item)
+        if med.catalog_id not in seen:
+            seen.add(med.catalog_id)
+            results.append(_display(med, item))
+    return Response(results)
 
 
-# ─── 4. فحص التضارب ─────────────────────────────────
+# ─── 4. فحص التضارب (DDInter، بالمواد الفعالة) ────────
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def check_interaction(request):
-    drug1 = request.GET.get('drug1', '')
-    drug2 = request.GET.get('drug2', '')
+    """drug1 / drug2 = active ingredients (comma separated) or medicine names known to the app."""
+    lang = _request_lang(request)
 
-    result = Medicine.objects.raw(
-        """
-        SELECT TOP 1 * FROM Medicine_Catalog 
-        WHERE name LIKE %s 
-        AND conflicts_with LIKE %s
-        """,
-        [f'%{drug1}%', f'%{drug2}%']
-    )
+    def medicine_for(text):
+        med = Medicine.objects.filter(name__iexact=text.strip()).first()
+        return med or Medicine(name=text, active_ingredient=', '.join(normalize_ingredients(text)))
 
-    result_list = list(result)
-
-    if result_list:
-        r = result_list[0]
-        return Response({
-            'has_conflict': True,
-            'severity': r.interaction_severity,
-            'description': r.interaction_description
-        })
+    a = medicine_for(request.GET.get('drug1', ''))
+    b = medicine_for(request.GET.get('drug2', ''))
+    result = check_medicines(a, b)
+    if result:
+        return Response({'has_conflict': True, 'severity': result['severity'],
+                         'description': _conflict_text(result, lang)})
+    unverified = resolve_medicine(a)[2] + resolve_medicine(b)[2]
+    if unverified:
+        return Response({'has_conflict': False, 'unverified': True,
+                         'description': _txt('unverified', lang, items=', '.join(unverified),
+                                             name=f'{a.name} / {b.name}')})
     return Response({'has_conflict': False})
 
 
@@ -188,73 +311,22 @@ def add_medicine(request):
         user_id=custom_user_id
     ).select_related('catalog')
 
-    # فحص التضارب مع كل دواء موجود
-    highest_severity = None
-    conflict_description = ''
+    # فحص التضارب باستخدام DDInter (بالمواد الفعالة فقط)
+    lang = _request_lang(request)
+    _, _, unverified = resolve_medicine(new_medicine)
 
-    print(f"\n=== INTERACTION CHECK ===")
-    print(f"New medicine: {new_medicine.name} | active: {new_medicine.active_ingredient} | conflicts_with: {new_medicine.conflicts_with}")
-
+    rank = {'Low': 1, 'Medium': 2, 'High': 3}
+    best = None
     for um in user_medicines:
-        print(f"Checking against: {um.catalog.name} | active: {um.catalog.active_ingredient} | conflicts_with: {um.catalog.conflicts_with}")
-
-        # Get all conflict entries for existing medicine
-        existing_conflicts = Medicine.objects.filter(
-            name__icontains=um.catalog.name
-        )
-
-        conflict = None
-        for ec in existing_conflicts:
-            if ec.conflicts_with:
-                cw = ec.conflicts_with.lower()
-                new_active = new_medicine.active_ingredient.lower()
-                new_name   = new_medicine.name.lower()
-                print(f"  [DIR1] conflicts_with={cw!r} | new_active={new_active!r} | new_name={new_name!r}")
-                if cw in new_active or cw in new_name:
-                    conflict = ec
-                    print(f"  [DIR1] MATCH!")
-                    break
-
-        # Check reverse direction
-        if not conflict:
-            new_conflicts = Medicine.objects.filter(
-                name__icontains=new_medicine.name
-            )
-            for nc in new_conflicts:
-                if nc.conflicts_with:
-                    cw = nc.conflicts_with.lower()
-                    ex_active = um.catalog.active_ingredient.lower()
-                    ex_name   = um.catalog.name.lower()
-                    print(f"  [DIR2] conflicts_with={cw!r} | ex_active={ex_active!r} | ex_name={ex_name!r}")
-                    if cw in ex_active or cw in ex_name:
-                        conflict = nc
-                        print(f"  [DIR2] MATCH!")
-                        break
-
-        if conflict:
-            sev = (conflict.interaction_severity or '').strip().capitalize()
-            print(f"  CONFLICT FOUND! severity raw={conflict.interaction_severity!r} -> normalized={sev}")
-            if sev == 'High':
-                highest_severity = 'High'
-                conflict_description = conflict.interaction_description
+        result = check_medicines(new_medicine, um.catalog)
+        if result and (best is None or rank[result['severity']] > rank[best['severity']]):
+            best = result
+            if result['severity'] == 'High':
                 break
-            elif sev == 'Medium':
-                highest_severity = 'Medium'
-                conflict_description = conflict.interaction_description
-            elif sev == 'Low' and highest_severity is None:
-                highest_severity = 'Low'
-                conflict_description = conflict.interaction_description
+    highest_severity = best['severity'] if best else None
+    conflict_description = _conflict_text(best, lang) if best else ''
+    unverified_text = _txt('unverified', lang, items=', '.join(unverified), name=new_medicine.name) if unverified else None
 
-    # فحص التداخل حسب المواد الفعالة (بيانات DDInter)
-    new_ingredients = ingredient_names(new_medicine.active_ingredient)
-    for um in user_medicines:
-        found = find_interaction(new_ingredients, ingredient_names(um.catalog.active_ingredient))
-        if found and SEVERITY_RANK[found[0]] > SEVERITY_RANK.get(highest_severity, 0):
-            highest_severity = found[0]
-            conflict_description = f'Interaction between {found[1]} (DDInter data)'
-            print(f"  [DDInter] {found[1]} -> {found[0]}")
-
-    print(f"=== RESULT: highest_severity={highest_severity!r} ===\n")
     # إذا التضارب عالي — ارفض الإضافة
     confirmed = str(request.data.get('confirmed', '')).lower() in ('true', '1')
 
@@ -281,7 +353,7 @@ def add_medicine(request):
             'requires_confirmation': True,
             'severity': 'High',
             'message': 'High-risk interaction! Send confirmed=true to add this medicine anyway.',
-            'description': conflict_description
+            'description': conflict_description + (('\n\n' + unverified_text) if unverified_text else '')
         }, status=status.HTTP_409_CONFLICT)
 
     # أضف الدواء
@@ -299,6 +371,11 @@ def add_medicine(request):
             response_data['warning'] = True
             response_data['severity'] = highest_severity
             response_data['description'] = conflict_description
+        if unverified_text:
+            # some ingredients have no DDInter data: never say "no interaction" for them
+            response_data['unverified'] = True
+            response_data['unverified_ingredients'] = unverified
+            response_data['unverified_message'] = unverified_text
         if allergy_match:
             response_data['warning'] = True
             response_data['allergy'] = allergy_match
@@ -327,25 +404,8 @@ def interaction_count(request):
                 continue
             checked_pairs.add(pair_key)
 
-            # فحص الاتجاه الأول
-            found = False
-            for ec in Medicine.objects.filter(name__icontains=um1.catalog.name):
-                if ec.conflicts_with:
-                    cw = ec.conflicts_with.lower()
-                    if cw in um2.catalog.active_ingredient.lower() or cw in um2.catalog.name.lower():
-                        count += 1
-                        found = True
-                        break
-            if found:
-                continue
-
-            # فحص الاتجاه العكسي
-            for ec in Medicine.objects.filter(name__icontains=um2.catalog.name):
-                if ec.conflicts_with:
-                    cw = ec.conflicts_with.lower()
-                    if cw in um1.catalog.active_ingredient.lower() or cw in um1.catalog.name.lower():
-                        count += 1
-                        break
+            if check_medicines(um1.catalog, um2.catalog):
+                count += 1
 
     return Response({'interaction_count': count})
 
@@ -672,37 +732,16 @@ def dose_summary(request):
 def ai_save(request):
     name = (request.data.get('name') or '').strip()
     if not name:
-        return Response({'error': 'name is required'},
-                        status=status.HTTP_400_BAD_REQUEST)
-
-    # المواد الفعالة: قائمة (active_ingredients) أو نص واحد (active_ingredient)
-    ingredients = request.data.get('active_ingredients')
-    if isinstance(ingredients, list):
-        active = ', '.join(str(i).strip() for i in ingredients if str(i).strip())
-    else:
-        active = (request.data.get('active_ingredient') or '').strip()
-    if not active:
-        return Response({'error': 'active_ingredient is required'},
-                        status=status.HTTP_400_BAD_REQUEST)
-
-    # إذا الدواء موجود بالكتالوج بنفس الاسم، نرجّع الموجود ولا نكرره
-    existing = Medicine.objects.filter(name__iexact=name).first()
-    if existing:
-        return Response({'catalog_id': existing.catalog_id,
-                         'name': existing.name,
-                         'created': False}, status=status.HTTP_200_OK)
-
-    med = Medicine.objects.create(
-        name=name[:150],
-        active_ingredient=active[:200],
-        strength=(request.data.get('strength') or None),
-        form=(request.data.get('form') or None),
-        description=(request.data.get('description') or None),
-    )
-    return Response({'catalog_id': med.catalog_id,
-                     'name': med.name,
-                     'created': True}, status=status.HTTP_201_CREATED)
-
+        return Response({'error': 'name is required'}, status=status.HTTP_400_BAD_REQUEST)
+    ingredients = request.data.get('active_ingredients') or request.data.get('active_ingredient') or ''
+    existed = Medicine.objects.filter(name__iexact=name).exists()
+    med = _save_gemini_medicine({
+        'name': name, 'active_ingredients': ingredients,
+        'strength': request.data.get('strength'), 'form': request.data.get('form'),
+        'description': request.data.get('description'),
+    })
+    return Response({'catalog_id': med.catalog_id, 'name': med.name, 'created': not existed},
+                    status=status.HTTP_200_OK if existed else status.HTTP_201_CREATED)
 
 
 # ─── 20. حساسية الأدوية (جلب + حفظ) ─────────────────
@@ -766,15 +805,51 @@ def safety_profile(request):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def identify_medicine(request):
-    scanned_text = request.data.get('scanned_text', '').strip()
-    if not scanned_text:
-        return Response({'error': 'scanned_text is required'},
+    image_b64 = (request.data.get('image_base64') or '').strip()
+    scanned_text = (request.data.get('scanned_text') or '').strip()
+
+    if not image_b64 and not scanned_text:
+        return Response({'error': 'image_base64 or scanned_text is required'},
                         status=status.HTTP_400_BAD_REQUEST)
 
+    lang = _request_lang(request)
     try:
-        from .gemini_service import identify_medicine as gemini_identify
-        result = gemini_identify(scanned_text)
-        return Response(result, status=status.HTTP_200_OK)
+        if image_b64:
+            import base64 as _b64
+            from .gemini_service import identify_medicine_from_image
+            result = identify_medicine_from_image(_b64.b64decode(image_b64), lang=lang)
+        else:
+            key = _cache_key('identify:' + lang, scanned_text)
+            result = cache.get(key)
+            if result is None:
+                from .gemini_service import identify_medicine as gemini_identify
+                result = gemini_identify(scanned_text, lang)
+                cache.set(key, result, GEMINI_CACHE_SECONDS)
     except Exception as e:
-        return Response({'error': 'AI service failed', 'detail': str(e)},
-                        status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        log.warning('identify-medicine: Gemini failed (%s), trying the text read on the phone', str(e)[:120])
+        result = _fallback_from_text(scanned_text)
+        if result is None:
+            return Response({'error': 'AI service failed', 'detail': str(e)},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    log.info('identify-medicine result: %s', result)
+    name = (result.get('name') or result.get('standardName') or '').strip()
+    if not name or name.lower() == 'unknown':
+        return Response({'standardName': 'unknown', 'name': 'unknown', 'activeIngredient': '',
+                         'active_ingredient': '', 'confidence': 'low'}, status=status.HTTP_200_OK)
+
+    med = _save_gemini_medicine(result)
+    shown = _display(med, result)
+    # The app looks the scanned name up with /medicines/search/ next: answer that from here, no 2nd Gemini call.
+    cache.set(_cache_key('search:' + lang, shown['name']), [result], GEMINI_CACHE_SECONDS)
+    return Response({
+        'catalog_id': med.catalog_id,
+        'standardName': shown['name'],
+        'name': shown['name'],
+        'activeIngredient': shown['active_ingredient'],
+        'active_ingredient': shown['active_ingredient'],
+        'strength': shown.get('strength'),
+        'form': shown.get('form'),
+        'description': shown.get('description'),
+        'confidence': result.get('confidence') or 'medium',
+    }, status=status.HTTP_200_OK)

@@ -76,19 +76,27 @@ WSGI_APPLICATION = 'medicine_tracker.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
+# Mac (FreeTDS driver) is the default; on Windows put these in .env:
+#   DB_DRIVER=ODBC Driver 17 for SQL Server
+#   DB_TRUSTED=yes        (Windows login, then DB_USER / DB_PASSWORD are not needed)
+DB_DRIVER = os.environ.get('DB_DRIVER', '/opt/homebrew/lib/libtdsodbc.so')
+USE_FREETDS = 'tds' in DB_DRIVER.lower()
+
+_db_options = {'driver': DB_DRIVER}
+if USE_FREETDS:
+    _db_options.update({'host_is_server': True, 'extra_params': 'TDS_Version=7.4'})
+if os.environ.get('DB_TRUSTED', '').lower() in ('yes', 'true', '1'):
+    _db_options['trusted_connection'] = 'yes'
+
 DATABASES = {
     'default': {
         'ENGINE': 'mssql',
         'NAME': os.environ.get('DB_NAME', 'medicine_app'),
-        'USER': os.environ['DB_USER'],
-        'PASSWORD': os.environ['DB_PASSWORD'],
+        'USER': os.environ.get('DB_USER', ''),
+        'PASSWORD': os.environ.get('DB_PASSWORD', ''),
         'HOST': os.environ.get('DB_HOST', '127.0.0.1'),
         'PORT': os.environ.get('DB_PORT', '1433'),
-        'OPTIONS': {
-            'driver': os.environ.get('DB_DRIVER', '/opt/homebrew/lib/libtdsodbc.so'),
-            'host_is_server': True,
-            'extra_params': 'TDS_Version=7.4',
-        },
+        'OPTIONS': _db_options,
     }
 }
 
@@ -143,49 +151,77 @@ SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(days=7),
     'REFRESH_TOKEN_LIFETIME': timedelta(days=30),
 }
-# FreeTDS can't bind timezone-aware datetimes, so send them as naive UTC.
-import datetime
-from mssql import base as _mssql_base
+# FreeTDS fixes (only needed with the FreeTDS driver)
+if USE_FREETDS:
+    # FreeTDS can't bind timezone-aware datetimes, so send them as naive UTC.
+    import datetime
+    from mssql import base as _mssql_base
 
-_orig_format_params = _mssql_base.CursorWrapper.format_params
-
-
-def _format_params(self, params):
-    fixed = tuple(
-        p.astimezone(datetime.timezone.utc).replace(tzinfo=None)
-        if isinstance(p, datetime.datetime) and p.tzinfo else p
-        for p in (params or ())
-    )
-    return _orig_format_params(self, fixed)
+    _orig_format_params = _mssql_base.CursorWrapper.format_params
 
 
-_mssql_base.CursorWrapper.format_params = _format_params
-# FreeTDS can't bind a None parameter to a datetimeoffset column,
-# so write NULL straight into INSERT/UPDATE statements instead.
-_orig_execute = _mssql_base.CursorWrapper.execute
+    def _format_params(self, params):
+        fixed = tuple(
+            p.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+            if isinstance(p, datetime.datetime) and p.tzinfo else p
+            for p in (params or ())
+        )
+        return _orig_format_params(self, fixed)
 
 
-def _execute(self, sql, params=None):
-    if (
-        params
-        and None in params
-        and isinstance(sql, str)
-        and sql.lstrip().upper().startswith(("INSERT", "UPDATE", "SET NOCOUNT ON INSERT", "SET NOCOUNT ON UPDATE"))
-    ):
-        parts = sql.split('%s')
-        if len(parts) - 1 == len(params):
-            out = [parts[0]]
-            kept = []
-            for value, tail in zip(params, parts[1:]):
-                if value is None:
-                    out.append('NULL')
-                else:
-                    out.append('%s')
-                    kept.append(value)
-                out.append(tail)
-            sql = ''.join(out)
-            params = tuple(kept)
-    return _orig_execute(self, sql, params)
+    _mssql_base.CursorWrapper.format_params = _format_params
+    # FreeTDS can't bind a None parameter to a datetimeoffset column,
+    # so write NULL straight into INSERT/UPDATE statements instead.
+    _orig_execute = _mssql_base.CursorWrapper.execute
 
 
-_mssql_base.CursorWrapper.execute = _execute
+    def _execute(self, sql, params=None):
+        if (
+            params
+            and None in params
+            and isinstance(sql, str)
+            and sql.lstrip().upper().startswith(("INSERT", "UPDATE", "SET NOCOUNT ON INSERT", "SET NOCOUNT ON UPDATE"))
+        ):
+            parts = sql.split('%s')
+            if len(parts) - 1 == len(params):
+                out = [parts[0]]
+                kept = []
+                for value, tail in zip(params, parts[1:]):
+                    if value is None:
+                        out.append('NULL')
+                    else:
+                        out.append('%s')
+                        kept.append(value)
+                    out.append(tail)
+                sql = ''.join(out)
+                params = tuple(kept)
+        return _orig_execute(self, sql, params)
+
+
+    _mssql_base.CursorWrapper.execute = _execute
+
+
+# Debug log: every request (with status) + AI errors go to server_debug.log next to manage.py
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {'plain': {'format': '%(asctime)s %(name)s %(levelname)s %(message)s'}},
+    'handlers': {
+        'console': {'class': 'logging.StreamHandler'},
+        'file': {'class': 'logging.FileHandler', 'filename': BASE_DIR / 'server_debug.log',
+                 'encoding': 'utf-8', 'formatter': 'plain'},
+    },
+    'loggers': {
+        'django.server': {'handlers': ['console', 'file'], 'level': 'INFO', 'propagate': False},
+        'django.request': {'handlers': ['console', 'file'], 'level': 'WARNING', 'propagate': False},
+        'api': {'handlers': ['console', 'file'], 'level': 'INFO', 'propagate': False},
+    },
+}
+
+# Gemini answers are remembered on disk (30 days) so the same search does not call Gemini again
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+        'LOCATION': BASE_DIR / 'gemini_cache',
+    }
+}
