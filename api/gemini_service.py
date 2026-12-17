@@ -90,17 +90,21 @@ The app user reads {language}. Everything the user sees must be in {language}:
 # Shared rules so text search and photo scan describe medicines the same way.
 _INGREDIENT_RULES = """
 - "active_ingredients" is a LIST with one item per active substance, written as the standard
-  English generic name in lowercase, the way drug-interaction databases (DrugBank / DDInter) write it.
+  English generic name in lowercase WITH its strength/dosage (e.g. "acetaminophen 500mg", "caffeine 65mg"),
+  the way drug-interaction databases (DrugBank / DDInter) write it.
   Use these names: "acetaminophen" (not paracetamol), "salbutamol" (not albuterol),
   "acetylsalicylic acid" (not aspirin), "clavulanic acid" (not potassium clavulanate).
   Drop salt words when the base drug is the usual name ("amlodipine", not "amlodipine besylate").
-- Combination products list every active substance (e.g. Augmentin -> ["amoxicillin", "clavulanic acid"]).
+- "active_ingredients_display" mirrors "active_ingredients" but translated to the user's language,
+  also including the strength for each substance (e.g. Arabic: "باراسيتامول 500mg + كافيين 65mg").
+- Combination products list every active substance with its dose (e.g. Augmentin -> ["amoxicillin 500mg", "clavulanic acid 125mg"]).
 - The name in Arabic or Turkish must be translated / transliterated to the name used on the package in Latin letters.
 - Never invent a medicine. If you are not sure it is a real medicine, leave it out."""
 
 
 def search_medicines(query: str, lang: str = 'en') -> list:
     """Typed search in any language (Arabic / Turkish / English, misspellings ok) -> up to 5 medicines."""
+    language = LANG_NAMES.get(lang, 'English')
     prompt = f"""You are a pharmacist assistant. A user typed this medicine search (any language, may be misspelled):
 "{query}"
 
@@ -112,7 +116,10 @@ Each item:
   "active_ingredients_display": ["same substances in the user's language"],
   "strength": "most common strength, e.g. 500 mg, or null",
   "form": "tablet / capsule / syrup / injection / cream / ... or null",
-  "description": "one short sentence: what it is used for"
+  "description": "one short sentence: what it is used for",
+  "usage": "2-3 sentences: what conditions or symptoms this medicine treats",
+  "how_to_use": "1-2 sentences: typical dosage and how to take it (with food, timing, etc.)",
+  "composition": "full composition list in {language}: every active substance with its amount per unit, plus key excipients if known (e.g. 'Ferrous fumarate 100mg, Microcrystalline cellulose, Magnesium stearate'). Null if unknown."
 }}
 Rules:{_INGREDIENT_RULES}{_language_rules(lang)}
 - The search text may be misspelled or written phonetically in Arabic/Turkish letters
@@ -128,6 +135,7 @@ Return ONLY the JSON array."""
 
 def identify_medicine_from_image(image_bytes: bytes, mime_type: str = 'image/jpeg', lang: str = 'en') -> dict:
     """Photo of a medicine box (Arabic / Turkish / English) -> one medicine."""
+    language = LANG_NAMES.get(lang, 'English')
     prompt = f"""You are a pharmacist assistant. Look at this medicine package image.
 Ignore manufacturer, batch numbers, expiry dates, barcode and instructions.
 
@@ -139,6 +147,9 @@ Return ONLY this JSON:
   "strength": "strength printed on the box, or null",
   "form": "tablet / capsule / syrup / ... or null",
   "description": "one short sentence: what it is used for",
+  "usage": "2-3 sentences: what conditions or symptoms this medicine treats",
+  "how_to_use": "1-2 sentences: typical dosage and how to take it (with food, timing, etc.)",
+  "composition": "full composition list in {language}: every active substance with its amount per unit, plus key excipients if known. Null if unknown.",
   "confidence": "high" or "medium" or "low"
 }}
 Rules:{_INGREDIENT_RULES}{_language_rules(lang)}"""

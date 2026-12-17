@@ -868,7 +868,10 @@ def identify_medicine(request):
         'active_ingredient': shown['active_ingredient'],
         'strength': shown.get('strength'),
         'form': shown.get('form'),
-        'description': shown.get('description'),
+        'description': result.get('description') or shown.get('description'),
+        'usage': result.get('usage'),
+        'how_to_use': result.get('how_to_use'),
+        'composition': result.get('composition'),
         'confidence': result.get('confidence') or 'medium',
     }, status=status.HTTP_200_OK)
 
